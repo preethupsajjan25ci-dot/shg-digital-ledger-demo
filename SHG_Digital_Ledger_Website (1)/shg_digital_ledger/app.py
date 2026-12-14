@@ -5,16 +5,29 @@ from flask import Flask, g, render_template, request, redirect, url_for, session
 from werkzeug.security import generate_password_hash, check_password_hash
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(APP_DIR, "shg_ledger.db")
+
+# On Render, set DATABASE_PATH to /var/data/shg_ledger.db and attach
+# a persistent disk mounted at /var/data. Locally, use the project folder.
+DB_PATH = os.environ.get(
+    "DATABASE_PATH",
+    os.path.join(APP_DIR, "shg_ledger.db")
+)
+os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("RENDER") == "true",
+)
 
 def db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
+        g.db = sqlite3.connect(DB_PATH, timeout=30)
         g.db.row_factory = sqlite3.Row
         g.db.execute("PRAGMA foreign_keys = ON")
+        g.db.execute("PRAGMA busy_timeout = 30000")
     return g.db
 
 @app.teardown_appcontext
@@ -57,10 +70,13 @@ def init_db():
       note TEXT DEFAULT '', receipt_code TEXT UNIQUE NOT NULL, created_by INTEGER NOT NULL,
       FOREIGN KEY(sangha_id) REFERENCES sanghas(id), FOREIGN KEY(member_id) REFERENCES members(id));
     """
-    with sqlite3.connect(DB_PATH) as conn:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(schema)
         conn.execute("CREATE TABLE IF NOT EXISTS owner_setup (id INTEGER PRIMARY KEY CHECK(id=1), done INTEGER DEFAULT 0)")
         conn.execute("INSERT OR IGNORE INTO owner_setup(id,done) VALUES(1,0)")
+        conn.commit()
 
 def setup_done():
     row = db().execute("SELECT COUNT(*) n FROM accounts WHERE role='owner'").fetchone()
@@ -324,6 +340,10 @@ def password():
 @app.errorhandler(403)
 def forbidden(_): return render_template("error.html",code=403,message="You do not have permission to open this page."),403
 
-if __name__=="__main__":
-    init_db()
-    app.run(debug=True)
+# Initialize tables when the module is imported by Gunicorn on Render.
+# CREATE TABLE IF NOT EXISTS keeps existing data intact.
+init_db()
+
+if __name__ == "__main__":
+    # Local development only. Render runs the app with Gunicorn.
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
